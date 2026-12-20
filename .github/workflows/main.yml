@@ -1,0 +1,59 @@
+name: Build and Deploy Consumer
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v3
+
+      - name: Log in to DockerHub
+        uses: docker/login-action@v2
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build Docker Image
+        run: |
+          docker build -t ${{ secrets.DOCKERHUB_USERNAME }}/ms-consumidor-tickets:latest .
+
+      - name: Push Docker Image
+        run: |
+          docker push ${{ secrets.DOCKERHUB_USERNAME }}/ms-consumidor-tickets:latest
+
+      - name: Add SSH Key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+
+      - name: SSH commands to deploy
+        run: |
+          ssh -i ~/.ssh/id_rsa -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ${{ secrets.USER_SERVER }}@${{ secrets.EC2_HOST }} << 'EOF'
+            echo ${{ secrets.DOCKERHUB_TOKEN }} | docker login -u ${{ secrets.DOCKERHUB_USERNAME }} --password-stdin
+            docker pull ${{ secrets.DOCKERHUB_USERNAME }}/ms-consumidor-tickets:latest
+
+            # Red compartida con my-app y rabbitmq
+            docker network inspect app-net >/dev/null 2>&1 || docker network create app-net
+
+            docker stop ms-consumidor-tickets || true && docker rm ms-consumidor-tickets || true
+
+            docker run -d --name ms-consumidor-tickets --network app-net --restart unless-stopped -p 8081:8081 \
+              -e RABBITMQ_HOST=rabbitmq \
+              -e RABBITMQ_PORT=5672 \
+              -e RABBITMQ_USER=${{ secrets.RABBITMQ_USER || 'guest' }} \
+              -e RABBITMQ_PASSWORD=${{ secrets.RABBITMQ_PASSWORD || 'guest' }} \
+              -e TNS_ADMIN=/app/wallet \
+              -e ORACLE_USER=${{ secrets.ORACLE_USER }} \
+              -e ORACLE_PASSWORD=${{ secrets.ORACLE_PASSWORD }} \
+              -v /home/${{ secrets.USER_SERVER }}/oracle-wallet:/app/wallet:ro \
+              ${{ secrets.DOCKERHUB_USERNAME }}/ms-consumidor-tickets:latest
+          EOF
